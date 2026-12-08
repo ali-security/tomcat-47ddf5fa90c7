@@ -13,12 +13,12 @@
 name: Smoke Test
 
 on:
-  push:
-    branches:
-      - 10.1.x
-  pull_request:
-    branches:
-      - 10.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Comma-separated test.name patterns (e.g. org/apache/coyote/http2/TestHttp2Limits.java); empty runs the smoke profile'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
         os: [ ubuntu-latest ]
     name: JDK${{ matrix.java }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
     - name: Git Checkout
       uses: actions/checkout@v4
@@ -45,11 +46,69 @@ jobs:
       with:
         java-version: ${{ matrix.java }}
         distribution: zulu
+        cache: maven
+        cache-dependency-path: build.properties.default
+    - name: Cache build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Install APR for Tomcat Native
+      run: sudo apt-get update && sudo apt-get install -y libapr1-dev libssl-dev
+    - name: Cache Tomcat Native
+      id: tcnative-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/tcnative
+        key: tcnative-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.properties.default') }}
+    - name: Build Tomcat Native (OpenSSL JNI tests)
+      if: steps.tcnative-cache.outputs.cache-hit != 'true'
+      run: |
+        v=$(grep '^tomcat-native.version=' build.properties.default | cut -d= -f2)
+        sum=$(grep '^tomcat-native.src.checksum.value=' build.properties.default | cut -d= -f2)
+        mkdir -p "$RUNNER_TEMP/tcnative-src" && cd "$RUNNER_TEMP/tcnative-src"
+        curl -fsSLo tcn.tar.gz "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/$v/source/tomcat-native-$v-src.tar.gz"
+        echo "$sum  tcn.tar.gz" | sha512sum -c -
+        tar xzf tcn.tar.gz && cd "tomcat-native-$v-src/native"
+        ./configure --with-apr=/usr/bin/apr-1-config --with-ssl=/usr --with-java-home="$JAVA_HOME" --prefix="$RUNNER_TEMP/tcnative"
+        make -j"$(nproc)" && make install
     - name: Build
       run: |
-        ant -noinput echoproperties deploy embed test-nio test-status
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ant -noinput echoproperties deploy embed test-nio test-status -Dtest.name=${{ inputs.test-filter }}
+        else
+          ant -noinput echoproperties deploy embed test-nio test-status
+        fi
       env:
-        ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke
+        ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke -Dtest.apr.loc=${{ runner.temp }}/tcnative/lib
+
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: |
+        total=0; failed=0; errored=0; skipped=0
+        for f in output/build/logs/TEST*.txt; do
+          line=$(grep -m1 '^Tests run:' "$f") || continue
+          r=$(echo "$line" | sed -E 's/.*Tests run: ([0-9]+).*/\1/')
+          fl=$(echo "$line" | sed -E 's/.*Failures: ([0-9]+).*/\1/')
+          e=$(echo "$line" | sed -E 's/.*Errors: ([0-9]+).*/\1/')
+          s=$(echo "$line" | sed -E 's/.*Skipped: ([0-9]+).*/\1/')
+          total=$((total+r)); failed=$((failed+fl)); errored=$((errored+e)); skipped=$((skipped+s))
+        done
+        echo "Skipped tests (with reason):"
+        grep -h -B1 'SKIPPED' output/build/logs/TEST*.txt | grep -v '^--$' | paste - - || echo "  none"
+        echo "TEST SUMMARY: Tests run: $total, Passed: $((total-failed-errored-skipped)), Failures: $failed, Errors: $errored, Skipped: $skipped"
+
+    - name: Stage tomcat-embed-core jar under its Maven name
+      run: |
+        v=$(grep -E '^version\.(major|minor|build)=' build.properties.default | cut -d= -f2 | paste -sd.)
+        cp output/embed/tomcat-embed-core.jar "output/embed/tomcat-embed-core-$v.jar"
+
+    - name: Upload tomcat-embed-core jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core
+        path: output/embed/tomcat-embed-core-*.jar
+        if-no-files-found: error
 
     - name: Upload logs
       if: ${{ !cancelled() }}
